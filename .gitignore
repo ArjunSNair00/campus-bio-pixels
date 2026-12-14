@@ -6,3 +6,7 @@ __pycache__/
 *.pyc
 *.pt
 .vercel
+
+.vercel
+# local dev helper, not part of the deployed site
+serve.py

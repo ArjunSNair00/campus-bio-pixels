@@ -24,12 +24,31 @@
       touch-action: manipulation;
     }
     #scanBtn:active { background: rgba(0, 240, 255, 0.3); }
+    #modeSelect {
+      font-family: monospace; font-size: 11px; font-weight: bold; letter-spacing: 1.5px;
+      background: rgba(0, 20, 30, 0.82); color: #00f0ff;
+      border: 1px solid rgba(0, 240, 255, 0.7); border-radius: 3px;
+      padding: 5px 8px; pointer-events: auto; cursor: pointer;
+      box-shadow: 0 0 10px rgba(0, 240, 255, 0.25);
+      text-transform: uppercase; outline: none;
+    }
+    #modeSelect option { background: #031017; color: #00f0ff; font-family: monospace; }
+    body.matrix #hud { color: #39ff7a; text-shadow: 0 0 8px rgba(60, 255, 120, 0.8); }
+    body.matrix #modeSelect { color: #39ff7a; border-color: rgba(60, 255, 120, 0.75); box-shadow: 0 0 10px rgba(60, 255, 120, 0.3); }
+    body.matrix #scanBtn {
+      color: #39ff7a; border-color: #39ff7a;
+      box-shadow: 0 0 18px rgba(60, 255, 120, 0.35), inset 0 0 10px rgba(60, 255, 120, 0.2);
+    }
+    body.matrix #scanBtn:active { background: rgba(60, 255, 120, 0.3); }
   </style>
 </head>
 <body>
   <div id="hud">
     <span id="status">ODRADEK // STARTING CAMERA...</span>
-    <span id="mode">LOCAL SCAN v2 // ON-DEVICE</span>
+    <select id="modeSelect" aria-label="Scan mode">
+      <option value="scan">ODRADEK SCAN</option>
+      <option value="matrix">MATRIX GLITCH</option>
+    </select>
   </div>
   <canvas id="glcanvas"></canvas>
   <canvas id="hudCanvas"></canvas>
@@ -37,7 +56,8 @@
 
   <script>
     const statusEl = document.getElementById('status');
-    const modeEl = document.getElementById('mode');
+    const modeSelect = document.getElementById('modeSelect');
+    let viewMode = modeSelect.value;
     const canvas = document.getElementById('glcanvas');
     const hudCanvas = document.getElementById('hudCanvas');
     const hudCtx = hudCanvas.getContext('2d');
@@ -48,6 +68,11 @@
     video.setAttribute('autoplay', '');
     video.setAttribute('muted', '');
     video.muted = true;
+
+    modeSelect.addEventListener('change', () => {
+      viewMode = modeSelect.value;
+      document.body.classList.toggle('matrix', viewMode === 'matrix');
+    });
 
     const vsSource = [
       'attribute vec2 a_pos;',
@@ -68,6 +93,7 @@
       'uniform vec2 u_res;',
       'uniform float u_pulse;',
       'uniform float u_time;',
+      'uniform float u_mode;',
       'varying vec2 v_uv;',
       'vec2 triGrid(vec2 p) {',
       '  vec2 s = vec2(1.0, 1.73205);',
@@ -92,8 +118,55 @@
       '  col = mix(col, c4, smoothstep(0.80, 1.00, t));',
       '  return col;',
       '}',
+      'float hash21(vec2 p) {',
+      '  p = fract(p * vec2(123.34, 456.21));',
+      '  p += dot(p, p + 45.32);',
+      '  return fract(p.x * p.y);',
+      '}',
+      'vec3 matrixScene(vec3 base, vec2 uv, float t, float pulse) {',
+      '  float scanning = step(pulse, 1.749);',
+      '  float progress = scanning > 0.5 ? clamp(pulse / 1.75, 0.0, 1.0) : 1.0;',
+      '  float glitch = scanning;',
+      '  float band = floor(uv.y * 28.0);',
+      '  float bandNoise = hash21(vec2(band, floor(t * 22.0)));',
+      '  float front = 1.0 - progress;',
+      '  float frontBand = exp(-pow((uv.y - front) * 16.0, 2.0));',
+      '  float shift = (bandNoise - 0.5) * 0.05 * glitch;',
+      '  shift += (bandNoise - 0.5) * frontBand * 0.08 * glitch;',
+      '  vec2 guv = vec2(fract(uv.x + shift), uv.y);',
+      '  float bigStep = floor(t * 9.0);',
+      '  float bigGlitch = step(0.95, hash21(vec2(bigStep, 7.0))) * glitch;',
+      '  guv.y = fract(guv.y + bigGlitch * (hash21(vec2(bigStep, 3.0)) - 0.5) * 0.04);',
+      '  float split = glitch * (0.002 + 0.006 * frontBand);',
+      '  vec3 sR = texture2D(u_tex, guv + vec2(split, 0.0)).rgb;',
+      '  vec3 sG = texture2D(u_tex, guv).rgb;',
+      '  vec3 sB = texture2D(u_tex, guv - vec2(split, 0.0)).rgb;',
+      '  vec3 src = vec3(sR.r, sG.g, sB.b);',
+      '  float lum = dot(src, vec3(0.299, 0.587, 0.114));',
+      '  vec3 col = vec3(lum * 0.10, pow(lum, 0.85) * 0.92, lum * 0.24);',
+      '  vec2 g = floor(vec2(guv.x * 54.0, guv.y * 30.0));',
+      '  float seed = hash21(vec2(g.x, 1.0));',
+      '  float speed = 0.15 + seed * 0.40;',
+      '  float head = fract(t * speed + seed * 7.0);',
+      '  float trail = head - guv.y;',
+      '  float len = 0.16 + seed * 0.34;',
+      '  float inTrail = step(0.0, trail) * step(trail, len);',
+      '  float glyph = step(0.42, hash21(g + floor(t * 6.0)));',
+      '  float fade = clamp(1.0 - trail / len, 0.0, 1.0);',
+      '  float headCell = 1.0 - smoothstep(0.0, 0.03, trail);',
+      '  vec3 codeGreen = vec3(0.16, 1.0, 0.38);',
+      '  col += codeGreen * inTrail * glyph * fade * 0.55;',
+      '  col = mix(col, vec3(0.80, 1.0, 0.86), inTrail * glyph * headCell * 0.85);',
+      '  col *= 0.84 + 0.16 * sin(uv.y * u_res.y * 1.6 + t * 8.0);',
+      '  col += codeGreen * frontBand * glitch * 0.85;',
+      '  return col;',
+      '}',
       'void main() {',
       '  vec3 base = texture2D(u_tex, v_uv).rgb;',
+      '  if (u_mode > 0.5) {',
+      '    gl_FragColor = vec4(matrixScene(base, v_uv, u_time, u_pulse), 1.0);',
+      '    return;',
+      '  }',
       '  if (u_pulse >= 1.75) {',
       '    gl_FragColor = vec4(base, 1.0);',
       '    return;',
@@ -380,6 +453,99 @@
       clack(endClack + 0.04, 2100 * snapShift, 0.45);
     }
 
+    function playMatrixPing() {
+      initAudioEngine();
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const dur = activeScanDur;
+
+      const master = audioCtx.createGain();
+      master.gain.setValueAtTime(0.9, now);
+
+      // bit-crusher waveshaper for the digital crunch
+      const crusher = audioCtx.createWaveShaper();
+      const curve = new Float32Array(512);
+      const levels = 10;
+      for (let i = 0; i < 512; i++) {
+        const x = (i / 255.5) - 1;
+        curve[i] = Math.round(x * levels) / levels;
+      }
+      crusher.curve = curve;
+
+      const hp = audioCtx.createBiquadFilter();
+      hp.type = 'highpass'; hp.frequency.value = 600;
+      const lp = audioCtx.createBiquadFilter();
+      lp.type = 'lowpass'; lp.frequency.value = 6500;
+      master.connect(crusher); crusher.connect(hp); hp.connect(lp); lp.connect(audioCtx.destination);
+
+      // stuttering feedback delay
+      const stutter = audioCtx.createDelay();
+      stutter.delayTime.setValueAtTime(0.055, now);
+      const fb = audioCtx.createGain(); fb.gain.value = 0.5;
+      stutter.connect(fb); fb.connect(stutter); stutter.connect(master);
+
+      // 1. data-burst noise ticks
+      let t = now;
+      while (t < now + dur * 0.55) {
+        const src = audioCtx.createBufferSource(); src.buffer = preNoiseBuf;
+        const bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(900 + Math.random() * 4200, t);
+        bp.Q.value = 2.5 + Math.random() * 6;
+        const g = audioCtx.createGain();
+        g.gain.setValueAtTime(0.28 + Math.random() * 0.22, t);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.012 + Math.random() * 0.03);
+        src.connect(bp); bp.connect(g); g.connect(master); g.connect(stutter);
+        src.start(t); src.stop(t + 0.06);
+        t += 0.018 + Math.random() * 0.05;
+      }
+
+      // 2. square-wave glitch chirp in stepped sample-and-hold jumps
+      const steps = Math.max(8, Math.floor(dur * 26));
+      [1, 1.5].forEach((mult, idx) => {
+        const osc = audioCtx.createOscillator();
+        osc.type = 'square';
+        const g = audioCtx.createGain();
+        const lvl = idx === 0 ? 0.16 : 0.07;
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.linearRampToValueAtTime(lvl, now + 0.02);
+        g.gain.setValueAtTime(lvl, now + dur * 0.82);
+        g.gain.exponentialRampToValueAtTime(0.0001, now + dur * 0.98);
+        const base = 1800 * mult;
+        for (let s = 0; s < steps; s++) {
+          const tt = now + (s / steps) * dur;
+          const prog = s / steps;
+          const jump = Math.random() < 0.25 ? 0.35 + Math.random() * 1.8 : 1.0 - prog * 0.55;
+          osc.frequency.setValueAtTime(Math.max(60, base * jump), tt);
+        }
+        osc.connect(g); g.connect(master); g.connect(stutter);
+        osc.start(now); osc.stop(now + dur + 0.02);
+      });
+
+      // 3. stutter retrigger at the tail
+      const tailStart = now + dur * 0.62;
+      for (let r = 0; r < 5; r++) {
+        const src = audioCtx.createBufferSource(); src.buffer = preNoiseBuf;
+        const bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass';
+        bp.frequency.value = 2600; bp.Q.value = 1.2;
+        const g = audioCtx.createGain();
+        const st = tailStart + r * 0.045;
+        g.gain.setValueAtTime(0.32, st);
+        g.gain.exponentialRampToValueAtTime(0.0001, st + 0.035);
+        src.connect(bp); bp.connect(g); g.connect(master); g.connect(stutter);
+        src.start(st); src.stop(st + 0.05);
+      }
+
+      // 4. terminal lock click
+      const end = now + dur;
+      const click = audioCtx.createOscillator(); click.type = 'square';
+      click.frequency.setValueAtTime(1320, end);
+      const cg = audioCtx.createGain();
+      cg.gain.setValueAtTime(0.2, end);
+      cg.gain.exponentialRampToValueAtTime(0.0001, end + 0.05);
+      click.connect(cg); cg.connect(master);
+      click.start(end); click.stop(end + 0.06);
+    }
+
     // ------------------------- HUD -------------------------
     let hudW = 0, hudH = 0;
     function drawScanHUD(pulseVal) {
@@ -394,11 +560,14 @@
       const cx = hudW * 0.5;
       const cy = hudH * 0.45;
       const ringR = Math.min(hudW, hudH) * (scanning ? 0.20 + progress * 0.06 : 0.15);
+      const pal = viewMode === 'matrix'
+        ? { line: 'rgba(60, 255, 120, 0.6)', text: 'rgba(60, 255, 120, 0.9)', dim: 'rgba(60, 255, 120, 0.55)', fill: '#39ff7a', idle: 'rgba(60, 255, 120, 0.25)', back: 'rgba(3, 18, 8, 0.55)', label: scanning ? 'DECODE ' : 'STANDBY // TAP PING' }
+        : { line: 'rgba(0, 240, 255, 0.55)', text: 'rgba(0, 240, 255, 0.85)', dim: 'rgba(0, 240, 255, 0.6)', fill: '#00f0ff', idle: 'rgba(0, 240, 255, 0.25)', back: 'rgba(0, 8, 14, 0.5)', label: scanning ? 'SWEEP ' : 'STANDBY // TAP PING' };
 
       hudCtx.save();
 
       // centre reticle
-      hudCtx.strokeStyle = 'rgba(0, 240, 255, 0.55)';
+      hudCtx.strokeStyle = pal.line;
       hudCtx.lineWidth = 1;
       hudCtx.beginPath();
       hudCtx.arc(cx, cy, ringR, 0, Math.PI * 2);
@@ -414,22 +583,23 @@
       const barW = Math.min(hudW * 0.62, 320);
       const barX = (hudW - barW) * 0.5;
       const barY = hudH - 132;
-      hudCtx.fillStyle = 'rgba(0, 8, 14, 0.5)';
+      hudCtx.fillStyle = pal.back;
       hudCtx.fillRect(barX - 10, barY - 24, barW + 20, 52);
       hudCtx.fillStyle = 'rgba(0, 12, 20, 0.55)';
       hudCtx.fillRect(barX, barY, barW, 4);
-      hudCtx.fillStyle = scanning ? '#00f0ff' : 'rgba(0, 240, 255, 0.25)';
+      hudCtx.fillStyle = scanning ? pal.fill : pal.idle;
       hudCtx.fillRect(barX, barY, barW * progress, 4);
 
       hudCtx.font = 'bold 10px monospace';
-      hudCtx.fillStyle = 'rgba(0, 240, 255, 0.85)';
+      hudCtx.fillStyle = pal.text;
       hudCtx.textAlign = 'center';
-      hudCtx.fillText(scanning ? 'SWEEP ' + Math.round(progress * 100) + '%' : 'STANDBY // TAP PING', cx, barY - 8);
+      const label = scanning ? pal.label + Math.round(progress * 100) + '%' : pal.label;
+      hudCtx.fillText(label, cx, barY - 8);
 
       const clutter = sceneStats.roughness;
       const surface = clutter > 0.20 ? 'CLUTTERED' : (clutter > 0.12 ? 'MIXED' : 'FLAT');
       hudCtx.textAlign = 'left';
-      hudCtx.fillStyle = 'rgba(0, 240, 255, 0.6)';
+      hudCtx.fillStyle = pal.dim;
       hudCtx.fillText('RANGE ' + (sceneStats.closeness * 100).toFixed(0) + '  SURFACE ' + surface, barX, barY + 20);
 
       hudCtx.restore();
@@ -445,7 +615,10 @@
       activeScanDur = scanDuration();
       pulse = 0.0;
       wasScanning = true;
-      if (withAudio) playOdradekPing();
+      if (withAudio) {
+        if (viewMode === 'matrix') playMatrixPing();
+        else playOdradekPing();
+      }
     }
 
     scanBtn.addEventListener('pointerdown', (e) => {
@@ -475,6 +648,7 @@
     const uResLoc = gl.getUniformLocation(prog, 'u_res');
     const uPulseLoc = gl.getUniformLocation(prog, 'u_pulse');
     const uTimeLoc = gl.getUniformLocation(prog, 'u_time');
+    const uModeLoc = gl.getUniformLocation(prog, 'u_mode');
 
     function getCoverScale() {
       if (!video.videoWidth || !video.videoHeight) return [1.0, 1.0];
@@ -532,6 +706,7 @@
       gl.uniform2f(uResLoc, canvas.width, canvas.height);
       gl.uniform1f(uPulseLoc, pulse);
       gl.uniform1f(uTimeLoc, t * 0.001);
+      gl.uniform1f(uModeLoc, viewMode === 'matrix' ? 1 : 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       requestAnimationFrame(render);
     }

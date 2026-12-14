@@ -2,10 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Odradek Split-Compute 3D Scanner</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Odradek Local Depth Scan</title>
   <style>
-    body, html { margin: 0; padding: 0; overflow: hidden; background: #000; user-select: none; }
+    html, body { margin: 0; padding: 0; overflow: hidden; background: #000; user-select: none; }
     canvas { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; display: block; }
     #hudCanvas { pointer-events: none; z-index: 2; }
     #hud {
@@ -28,8 +28,8 @@
 </head>
 <body>
   <div id="hud">
-    <span id="status">ODRADEK // LINKING PC...</span>
-    <span>DYN-SCAN: V32.0</span>
+    <span id="status">ODRADEK // STARTING CAMERA...</span>
+    <span id="mode">LOCAL SCAN v2 // ON-DEVICE</span>
   </div>
   <canvas id="glcanvas"></canvas>
   <canvas id="hudCanvas"></canvas>
@@ -37,11 +37,11 @@
 
   <script>
     const statusEl = document.getElementById('status');
+    const modeEl = document.getElementById('mode');
     const canvas = document.getElementById('glcanvas');
     const hudCanvas = document.getElementById('hudCanvas');
     const hudCtx = hudCanvas.getContext('2d');
-    const gl = canvas.getContext('webgl');
-    gl.getExtension('OES_standard_derivatives');
+    const gl = canvas.getContext('webgl', { antialias: false, alpha: false });
 
     const video = document.createElement('video');
     video.setAttribute('playsinline', '');
@@ -62,9 +62,6 @@
     ].join('\n');
 
     const fsSource = [
-      '#ifdef GL_OES_standard_derivatives',
-      '  #extension GL_OES_standard_derivatives : enable',
-      '#endif',
       'precision mediump float;',
       'uniform sampler2D u_tex;',
       'uniform sampler2D u_depthTex;',
@@ -117,7 +114,7 @@
       '  float wire = 1.0 - smoothstep(lineWidth, lineWidth + 0.025, tri.x);',
       '  float nodes = 1.0 - smoothstep(0.04, 0.11, tri.y);',
       '  float contour = 1.0 - smoothstep(0.018, 0.055, abs(fract(depth * 10.0 - u_time * 0.22) - 0.5));',
-      '  float depthArrival = (1.0 - depth) * 1.15 + abs(v_uv.x - 0.5) * 0.25;',
+      '  float depthArrival = (1.0 - depth) * 1.05 + abs(v_uv.x - 0.5) * (0.15 + (1.0 - depth) * 0.45);',
       '  float frontFade = smoothstep(0.12, -0.02, depthArrival - u_pulse);',
       '  float backFade = smoothstep(0.68, 0.0, u_pulse - depthArrival);',
       '  float globalFade = smoothstep(1.75, 1.35, u_pulse);',
@@ -133,10 +130,14 @@
       '  gl_FragColor = vec4(darkWorld + heatmapFill + wireframeGlow + leadingGlow, 1.0);',
       '}'
     ].join('\n');
+
     function compile(type, src) {
       const s = gl.createShader(type);
       gl.shaderSource(s, src);
       gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error(gl.getShaderInfoLog(s));
+      }
       return s;
     }
 
@@ -144,11 +145,14 @@
     gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSource));
     gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSource));
     gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error(gl.getProgramInfoLog(prog));
+    }
     gl.useProgram(prog);
 
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     const posLoc = gl.getAttribLocation(prog, 'a_pos');
     gl.enableVertexAttribArray(posLoc);
     gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
@@ -159,14 +163,85 @@
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       return t;
     }
     const tex = createTex();
     const depthTex = createTex();
-    const depthImg = new Image();
-    let depthReady = false;
-    depthImg.onload = () => { depthReady = true; };
 
+    // ---------------------------------------------------------------
+    // Local pseudo-depth field: no ML, no server. A cheap perspective +
+    // edge-energy estimate keeps the wireframe anchored to the scene.
+    // ---------------------------------------------------------------
+    const procW = 160, procH = 120;
+    const procCanvas = document.createElement('canvas');
+    procCanvas.width = procW; procCanvas.height = procH;
+    const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+
+    const depthCanvas = document.createElement('canvas');
+    depthCanvas.width = procW; depthCanvas.height = procH;
+    const depthCtx = depthCanvas.getContext('2d');
+    const depthImageData = depthCtx.createImageData(procW, procH);
+    const depthSmooth = new Float32Array(procW * procH);
+    let depthPrimed = false;
+    let syntheticMode = false;
+
+    let sceneStats = { closeness: 0.45, roughness: 0.22 };
+
+    function updateDepthField(tNow) {
+      const cameraLive = video.readyState >= 2 && video.videoWidth > 0;
+      if (!cameraLive && !syntheticMode) return false;
+
+      let src = null;
+      if (cameraLive) {
+        procCtx.drawImage(video, 0, 0, procW, procH);
+        src = procCtx.getImageData(0, 0, procW, procH).data;
+      }
+      const out = depthImageData.data;
+      const seconds = tNow * 0.001;
+      let sum = 0, sumSq = 0;
+
+      for (let y = 0; y < procH; y++) {
+        // Bottom of frame = ground under the camera (near), top = horizon (far)
+        const persp = y / (procH - 1);
+        for (let x = 0; x < procW; x++) {
+          const i = (y * procW + x) * 4;
+          let d;
+          if (src) {
+            const lum = (src[i] * 77 + src[i + 1] * 150 + src[i + 2] * 29) >> 8;
+            const ix = (x < procW - 2 ? i + 8 : i);
+            const iy = (y < procH - 2 ? i + procW * 4 : i);
+            const lumR = (src[ix] * 77 + src[ix + 1] * 150 + src[ix + 2] * 29) >> 8;
+            const lumD = (src[iy] * 77 + src[iy + 1] * 150 + src[iy + 2] * 29) >> 8;
+            const edge = (Math.abs(lum - lumR) + Math.abs(lum - lumD)) * 0.0021;
+            d = persp * 0.60 + edge + (1 - lum / 255) * 0.16;
+          } else {
+            // No camera: rolling procedural terrain so the sweep is still demonstrable
+            const ridge = Math.abs(Math.sin(x * 0.055 + Math.sin(y * 0.043 + seconds * 0.7) * 2.2));
+            d = persp * 0.52 + ridge * 0.30 + 0.08;
+          }
+          d = d < 0 ? 0 : (d > 1 ? 1 : d);
+          const n = y * procW + x;
+          const v = depthPrimed ? depthSmooth[n] * 0.62 + d * 0.38 : d;
+          depthSmooth[n] = v;
+          const px = v * 255;
+          out[i] = out[i + 1] = out[i + 2] = px;
+          out[i + 3] = 255;
+          sum += v;
+          sumSq += v * v;
+        }
+      }
+
+      const count = procW * procH;
+      const mean = sum / count;
+      const variance = Math.max(0, sumSq / count - mean * mean);
+      sceneStats = { closeness: mean, roughness: Math.sqrt(variance) };
+      depthPrimed = true;
+      depthCtx.putImageData(depthImageData, 0, 0);
+      return true;
+    }
+
+    // ------------------------- audio -------------------------
     let audioCtx = null, preNoiseBuf = null;
     function initAudioEngine() {
       if (!audioCtx) {
@@ -180,20 +255,19 @@
     }
     window.addEventListener('pointerdown', initAudioEngine, { once: true });
 
-            let sceneStats = { closeness: 0.45, roughness: 0.22 };
-    let activeScanDur = 1.80;
+    let activeScanDur = 1.8;
+
+    function scanDuration() {
+      return 0.75 + (1.0 - sceneStats.closeness) * 2.10;
+    }
 
     function playOdradekPing() {
-      initAudioEngine();
+      if (!audioCtx) return;
       const now = audioCtx.currentTime;
+      const closeness = sceneStats.closeness;
+      const roughness = sceneStats.roughness;
 
-      const closeness = sceneStats.closeness;   // 0.0 = far/open, 1.0 = close/tight
-      const roughness = sceneStats.roughness;   // 0.0 = flat, 0.4+ = cluttered
-      const objList = detections.slice(0, 5);
-
-      // Dynamic scan duration: 0.75s up close -> 2.85s in wide open spaces
-      const scanDur = 0.75 + (1.0 - closeness) * 2.10;
-      activeScanDur = scanDur;
+      const scanDur = activeScanDur;
 
       const master = audioCtx.createGain();
       master.gain.setValueAtTime(1.0, now);
@@ -206,7 +280,6 @@
       comp.threshold.setValueAtTime(-14, now); comp.ratio.setValueAtTime(8, now); comp.attack.setValueAtTime(0.001, now);
       master.connect(presence); presence.connect(airBoost); airBoost.connect(comp); comp.connect(audioCtx.destination);
 
-      // Echo delay scales with room size
       const d1 = audioCtx.createDelay();
       d1.delayTime.value = 0.09 + (1.0 - closeness) * 0.24;
       const fb1 = audioCtx.createGain();
@@ -223,14 +296,16 @@
       cHP.type = 'highpass'; cHP.frequency.value = 4200;
       cDelay.connect(cHP); cHP.connect(cFb); cFb.connect(cDelay); cHP.connect(master);
 
-      function odradekClack(t, pitch, vol) {
+      function clack(t, pitch, vol) {
         const src = audioCtx.createBufferSource(); src.buffer = preNoiseBuf;
-        const bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.setValueAtTime(pitch, t); bp.Q.value = 8.5;
-        const g = audioCtx.createGain(); g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.022);
+        const bp = audioCtx.createBiquadFilter(); bp.type = 'bandpass';
+        bp.frequency.setValueAtTime(pitch, t); bp.Q.value = 8.5;
+        const g = audioCtx.createGain();
+        g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.022);
         src.connect(bp); bp.connect(g); g.connect(master); src.start(t);
       }
 
-      function triggerVRCrystal(t, baseFreq, dur, amp, panVal) {
+      function crystal(t, baseFreq, dur, amp, panVal) {
         const c1 = audioCtx.createOscillator(); const c2 = audioCtx.createOscillator();
         const mod = audioCtx.createOscillator(); const modG = audioCtx.createGain();
         const g = audioCtx.createGain(); const overG = audioCtx.createGain();
@@ -240,7 +315,8 @@
         mod.type = 'triangle'; mod.frequency.setValueAtTime(baseFreq * 2.0, t);
         modG.gain.setValueAtTime(baseFreq * (1.1 + roughness * 1.4), t);
         modG.gain.exponentialRampToValueAtTime(2, t + dur * 0.45);
-        g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(amp, t + 0.0005); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+        g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(amp, t + 0.0005);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
 
         mod.connect(modG); modG.connect(c1.frequency);
         c1.connect(g); c2.connect(overG); overG.connect(g);
@@ -248,41 +324,39 @@
         if (audioCtx.createStereoPanner && typeof panVal === 'number') {
           const panner = audioCtx.createStereoPanner();
           panner.pan.setValueAtTime(Math.max(-1, Math.min(1, panVal)), t);
-          g.connect(panner);
-          panner.connect(master);
-          panner.connect(cDelay);
+          g.connect(panner); panner.connect(master); panner.connect(cDelay);
         } else {
-          g.connect(master);
-          g.connect(cDelay);
+          g.connect(master); g.connect(cDelay);
         }
 
         mod.start(t); c1.start(t); c2.start(t);
         mod.stop(t + dur + 0.004); c1.stop(t + dur + 0.004); c2.stop(t + dur + 0.004);
       }
 
-      // 1. Deploy snaps
       const snapShift = 0.88 + closeness * 0.28;
-      odradekClack(now, 3100 * snapShift, 0.95);
-      triggerVRCrystal(now, 6600 * snapShift, 0.048, 0.20, 0);
-      odradekClack(now + 0.036, 3950 * snapShift, 0.85);
+      clack(now, 3100 * snapShift, 0.95);
+      crystal(now, 6600 * snapShift, 0.048, 0.20, 0);
+      clack(now + 0.036, 3950 * snapShift, 0.85);
 
-      // 2. Variable-length hollow radar wave
       const pStart = now + 0.02;
       const baseRadar = 640 + closeness * 220;
       const subPing = audioCtx.createOscillator(); const mainPing = audioCtx.createOscillator();
       const pingFilter = audioCtx.createBiquadFilter(); const pingGain = audioCtx.createGain(); const subPingGain = audioCtx.createGain();
-      subPing.type = 'sine'; subPing.frequency.setValueAtTime(baseRadar * 0.5, pStart); subPing.frequency.exponentialRampToValueAtTime(baseRadar * 0.46, pStart + scanDur);
+      subPing.type = 'sine'; subPing.frequency.setValueAtTime(baseRadar * 0.5, pStart);
+      subPing.frequency.exponentialRampToValueAtTime(baseRadar * 0.46, pStart + scanDur);
       subPingGain.gain.value = 0.32;
-      mainPing.type = 'sine'; mainPing.frequency.setValueAtTime(baseRadar, pStart); mainPing.frequency.exponentialRampToValueAtTime(baseRadar * 0.92, pStart + scanDur);
+      mainPing.type = 'sine'; mainPing.frequency.setValueAtTime(baseRadar, pStart);
+      mainPing.frequency.exponentialRampToValueAtTime(baseRadar * 0.92, pStart + scanDur);
       pingFilter.type = 'bandpass'; pingFilter.frequency.setValueAtTime(baseRadar, pStart); pingFilter.Q.value = 2.2;
-      pingGain.gain.setValueAtTime(0.0001, pStart); pingGain.gain.linearRampToValueAtTime(0.18, pStart + 0.012); pingGain.gain.exponentialRampToValueAtTime(0.0001, pStart + scanDur);
+      pingGain.gain.setValueAtTime(0.0001, pStart);
+      pingGain.gain.linearRampToValueAtTime(0.18, pStart + 0.012);
+      pingGain.gain.exponentialRampToValueAtTime(0.0001, pStart + scanDur);
       subPing.connect(subPingGain); subPingGain.connect(pingFilter);
       mainPing.connect(pingFilter); pingFilter.connect(pingGain);
       pingGain.connect(master); pingGain.connect(d1);
       subPing.start(pStart); mainPing.start(pStart);
       subPing.stop(pStart + scanDur + 0.02); mainPing.stop(pStart + scanDur + 0.02);
 
-      // 3. Crystal cascade stretched or compressed across the exact scanDur
       const timeScale = scanDur / 1.80;
       let cursor = pStart + 0.02 * timeScale;
       let interval = (0.034 - closeness * 0.015) * timeScale;
@@ -292,116 +366,89 @@
         const progress = (cursor - pStart) / scanDur;
         const jitter = (Math.random() - 0.5) * 320 * roughness;
         const pan = (Math.random() - 0.5) * 1.4;
-        triggerVRCrystal(cursor, startCrystal * Math.pow(0.45, progress) + jitter, (0.025 + progress * 0.045) * Math.min(1.4, timeScale), 0.16 * (1.0 - progress * 0.42), pan);
+        crystal(cursor, startCrystal * Math.pow(0.45, progress) + jitter,
+          (0.025 + progress * 0.045) * Math.min(1.4, timeScale),
+          0.16 * (1.0 - progress * 0.42), pan);
         cursor += interval;
         interval *= Math.max(1.09, stretch);
       }
 
-      // 4. YOLOv8 target-lock chimes scaled to scanDur
-      objList.forEach(obj => {
-        const objDist = 1.0 - (typeof obj.closeness === 'number' ? obj.closeness : 0.5);
-        const hitTime = pStart + (0.06 + objDist * 0.78) * scanDur;
-        const isHazard = (obj.label === 'person' || obj.label === 'car' || obj.label === 'dog');
-        if (isHazard) {
-          triggerVRCrystal(hitTime, 2350, 0.055, 0.22, obj.pan || 0);
-          triggerVRCrystal(hitTime + 0.045, 1980, 0.075, 0.22, obj.pan || 0);
-        } else {
-          triggerVRCrystal(hitTime, 5280 + obj.closeness * 1800, 0.065, 0.19, obj.pan || 0);
-        }
-      });
-
-      // 5. Retract clacks fire right as the variable-length scan ends
       const endClack = pStart + scanDur + 0.02;
-      odradekClack(endClack, 2800 * snapShift, 0.55);
-      odradekClack(endClack + 0.04, 2100 * snapShift, 0.45);
+      clack(endClack, 2800 * snapShift, 0.55);
+      clack(endClack + 0.04, 2100 * snapShift, 0.45);
     }
 
-    const streamCanvas = document.createElement('canvas');
-    streamCanvas.width = 320; streamCanvas.height = 240;
-    const streamCtx = streamCanvas.getContext('2d');
-
-    let detections = new Array();
-    let ws = null;
-    let wsBusy = false;
-
-    function connectPC() {
-      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(proto + '//' + location.host + '/ws');
-      ws.onopen = () => { statusEl.textContent = 'ODRADEK + PC GPU // LINKED'; };
-      ws.onclose = () => {
-        statusEl.textContent = 'ODRADEK // RECONNECTING PC...';
-        setTimeout(connectPC, 1500);
-      };
-      ws.onmessage = (e) => {
-        wsBusy = false;
-        const data = JSON.parse(e.data);
-        if (data.depth) depthImg.src = 'data:image/jpeg;base64,' + data.depth;
-        if (data.objects) detections = data.objects;
-        if (data.stats) sceneStats = data.stats;
-      };
-    }
-    connectPC();
-
-    function getCoverScale() {
-      if (!video.videoWidth || !video.videoHeight) return [1.0, 1.0];
-      const screenAspect = canvas.width / canvas.height;
-      const videoAspect = video.videoWidth / video.videoHeight;
-      return screenAspect > videoAspect ? [1.0, videoAspect / screenAspect] : [screenAspect / videoAspect, 1.0];
-    }
-
+    // ------------------------- HUD -------------------------
     let hudW = 0, hudH = 0;
-    function drawTacticalHUD(pulseVal) {
+    function drawScanHUD(pulseVal) {
       if (hudW !== window.innerWidth || hudH !== window.innerHeight) {
         hudW = window.innerWidth; hudH = window.innerHeight;
         hudCanvas.width = hudW; hudCanvas.height = hudH;
       }
       hudCtx.clearRect(0, 0, hudW, hudH);
-      if (!video.videoWidth || detections.length === 0 || pulseVal > 1.72) return;
 
-      const scale = Math.max(hudW / video.videoWidth, hudH / video.videoHeight);
-      const dispW = video.videoWidth * scale;
-      const dispH = video.videoHeight * scale;
-      const offsetX = (hudW - dispW) * 0.5;
-      const offsetY = (hudH - dispH) * 0.5;
-      const alpha = Math.min(1.0, (1.72 - pulseVal) * 2.5) * Math.min(1.0, pulseVal * 5.0);
-      if (alpha <= 0.02) return;
+      const scanning = pulseVal < 1.75;
+      const progress = Math.min(1, pulseVal / 1.75);
+      const cx = hudW * 0.5;
+      const cy = hudH * 0.45;
+      const ringR = Math.min(hudW, hudH) * (scanning ? 0.20 + progress * 0.06 : 0.15);
 
       hudCtx.save();
-      hudCtx.globalAlpha = alpha;
-      hudCtx.font = 'bold 11px monospace';
 
-      detections.forEach(det => {
-        const x = det.box[0] * dispW + offsetX;
-        const y = det.box[1] * dispH + offsetY;
-        const w = det.box[2] * dispW;
-        const h = det.box[3] * dispH;
-        const col = (det.label === 'person' || det.label === 'car' || det.label === 'dog') ? '#ff6a00' : '#00f0ff';
+      // centre reticle
+      hudCtx.strokeStyle = 'rgba(0, 240, 255, 0.55)';
+      hudCtx.lineWidth = 1;
+      hudCtx.beginPath();
+      hudCtx.arc(cx, cy, ringR, 0, Math.PI * 2);
+      hudCtx.stroke();
+      hudCtx.beginPath();
+      hudCtx.moveTo(cx - ringR - 8, cy); hudCtx.lineTo(cx - ringR - 22, cy);
+      hudCtx.moveTo(cx + ringR + 8, cy); hudCtx.lineTo(cx + ringR + 22, cy);
+      hudCtx.moveTo(cx, cy - ringR - 8); hudCtx.lineTo(cx, cy - ringR - 22);
+      hudCtx.moveTo(cx, cy + ringR + 8); hudCtx.lineTo(cx, cy + ringR + 22);
+      hudCtx.stroke();
 
-        hudCtx.strokeStyle = col; hudCtx.lineWidth = 1.5;
-        const bLen = Math.min(18, w * 0.22, h * 0.22);
-        hudCtx.beginPath();
-        hudCtx.moveTo(x, y + bLen); hudCtx.lineTo(x, y); hudCtx.lineTo(x + bLen, y);
-        hudCtx.moveTo(x + w - bLen, y); hudCtx.lineTo(x + w, y); hudCtx.lineTo(x + w, y + bLen);
-        hudCtx.moveTo(x, y + h - bLen); hudCtx.lineTo(x, y + h); hudCtx.lineTo(x + bLen, y + h);
-        hudCtx.moveTo(x + w - bLen, y + h); hudCtx.lineTo(x + w, y + h); hudCtx.lineTo(x + w, y + h - bLen);
-        hudCtx.stroke();
+      // sweep progress bar
+      const barW = Math.min(hudW * 0.62, 320);
+      const barX = (hudW - barW) * 0.5;
+      const barY = hudH - 132;
+      hudCtx.fillStyle = 'rgba(0, 8, 14, 0.5)';
+      hudCtx.fillRect(barX - 10, barY - 24, barW + 20, 52);
+      hudCtx.fillStyle = 'rgba(0, 12, 20, 0.55)';
+      hudCtx.fillRect(barX, barY, barW, 4);
+      hudCtx.fillStyle = scanning ? '#00f0ff' : 'rgba(0, 240, 255, 0.25)';
+      hudCtx.fillRect(barX, barY, barW * progress, 4);
 
-        const tag = det.label.toUpperCase() + ' // ' + Math.round(det.score * 100) + '%';
-        const tagW = hudCtx.measureText(tag).width + 10;
-        const tagY = Math.max(18, y - 6);
-        hudCtx.fillStyle = 'rgba(0, 12, 20, 0.82)';
-        hudCtx.fillRect(x, tagY - 12, tagW, 15);
-        hudCtx.fillStyle = col;
-        hudCtx.fillText(tag, x + 5, tagY - 1);
-      });
+      hudCtx.font = 'bold 10px monospace';
+      hudCtx.fillStyle = 'rgba(0, 240, 255, 0.85)';
+      hudCtx.textAlign = 'center';
+      hudCtx.fillText(scanning ? 'SWEEP ' + Math.round(progress * 100) + '%' : 'STANDBY // TAP PING', cx, barY - 8);
+
+      const clutter = sceneStats.roughness;
+      const surface = clutter > 0.20 ? 'CLUTTERED' : (clutter > 0.12 ? 'MIXED' : 'FLAT');
+      hudCtx.textAlign = 'left';
+      hudCtx.fillStyle = 'rgba(0, 240, 255, 0.6)';
+      hudCtx.fillText('RANGE ' + (sceneStats.closeness * 100).toFixed(0) + '  SURFACE ' + surface, barX, barY + 20);
+
       hudCtx.restore();
     }
 
+    // ------------------------- scan control -------------------------
     let pulse = 2.0;
-    document.getElementById('scanBtn').addEventListener('pointerdown', (e) => {
-      e.preventDefault();
+    let wasScanning = false;
+    const scanBtn = document.getElementById('scanBtn');
+
+    function startScan(withAudio) {
+      if (pulse < 1.75) return;
+      activeScanDur = scanDuration();
       pulse = 0.0;
-      playOdradekPing();
+      wasScanning = true;
+      if (withAudio) playOdradekPing();
+    }
+
+    scanBtn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      startScan(true);
     });
 
     navigator.mediaDevices.getUserMedia({
@@ -410,8 +457,16 @@
     }).then(stream => {
       video.srcObject = stream;
       return video.play();
-    }).catch(err => { statusEl.textContent = 'CAM ERR: ' + err.message; });
+    }).then(() => {
+      statusEl.textContent = 'ODRADEK // LOCAL SCAN READY';
+    }).catch(err => {
+      // No camera: keep the scan alive on a generated depth field
+      syntheticMode = true;
+      statusEl.textContent = 'NO CAMERA // SYNTHETIC FIELD';
+      console.warn('camera unavailable:', err.message);
+    });
 
+    // ------------------------- render -------------------------
     const uTexLoc = gl.getUniformLocation(prog, 'u_tex');
     const uDepthLoc = gl.getUniformLocation(prog, 'u_depthTex');
     const uUvScaleLoc = gl.getUniformLocation(prog, 'u_uvScale');
@@ -419,7 +474,15 @@
     const uPulseLoc = gl.getUniformLocation(prog, 'u_pulse');
     const uTimeLoc = gl.getUniformLocation(prog, 'u_time');
 
-    let lastW = 0, lastH = 0, lastSendTime = 0;
+    function getCoverScale() {
+      if (!video.videoWidth || !video.videoHeight) return [1.0, 1.0];
+      const screenAspect = canvas.width / canvas.height;
+      const videoAspect = video.videoWidth / video.videoHeight;
+      return screenAspect > videoAspect ? [1.0, videoAspect / screenAspect] : [screenAspect / videoAspect, 1.0];
+    }
+
+    let lastW = 0, lastH = 0, lastDepthAt = 0, lastFrameT = 0, autoScanned = false;
+
     function render(t) {
       const targetW = window.innerWidth;
       const targetH = window.innerHeight;
@@ -429,32 +492,40 @@
         lastW = targetW; lastH = targetH;
       }
 
-      if (video.readyState >= video.HAVE_CURRENT_DATA && video.videoWidth > 0) {
+      if (video.readyState >= 2 && video.videoWidth > 0) {
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, video);
         gl.uniform1i(uTexLoc, 0);
-
-        if (depthReady) {
-          gl.activeTexture(gl.TEXTURE1);
-          gl.bindTexture(gl.TEXTURE_2D, depthTex);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, depthImg);
-          gl.uniform1i(uDepthLoc, 1);
-        }
-
-        if (ws && ws.readyState === WebSocket.OPEN && !wsBusy && (t - lastSendTime > 90)) {
-          wsBusy = true;
-          lastSendTime = t;
-          streamCtx.drawImage(video, 0, 0, 320, 240);
-          streamCanvas.toBlob(blob => {
-            if (blob && ws.readyState === WebSocket.OPEN) ws.send(blob);
-            else wsBusy = false;
-          }, 'image/jpeg', 0.65);
-        }
       }
 
-      if (pulse < 1.75) pulse += (1.75 / (activeScanDur * 60.0));
-      drawTacticalHUD(pulse);
+      if (!autoScanned && (syntheticMode || (video.readyState >= 2 && video.videoWidth > 0))) {
+        autoScanned = true;
+        statusEl.textContent = syntheticMode ? 'NO CAMERA // SYNTHETIC FIELD' : 'ODRADEK // LOCAL SCAN READY';
+        startScan(false);
+      }
+
+      if (t - lastDepthAt > 90 && updateDepthField(t)) {
+        lastDepthAt = t;
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, depthTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, depthCanvas);
+        gl.uniform1i(uDepthLoc, 1);
+      }
+
+      // Time-based sweep so 90/120 Hz screens scan at the same speed as 60 Hz
+      const dt = lastFrameT ? Math.min(0.1, (t - lastFrameT) * 0.001) : 0.016;
+      lastFrameT = t;
+
+      if (pulse < 1.75) {
+        pulse += (1.75 / activeScanDur) * dt;
+        if (pulse > 1.75) pulse = 1.75;
+      } else if (wasScanning) {
+        wasScanning = false;
+        pulse = 2.0;
+      }
+
+      drawScanHUD(pulse);
       const uvScale = getCoverScale();
       gl.uniform2f(uUvScaleLoc, uvScale[0], uvScale[1]);
       gl.uniform2f(uResLoc, canvas.width, canvas.height);

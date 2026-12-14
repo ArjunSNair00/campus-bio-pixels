@@ -1,0 +1,8 @@
+# local-only / archived
+archive/
+node_modules/
+weights/
+__pycache__/
+*.pyc
+*.pt
+.vercel

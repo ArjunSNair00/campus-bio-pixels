@@ -262,6 +262,8 @@
     }
 
     function playOdradekPing() {
+      // Must run inside the gesture: the first tap is what unlocks audio on mobile
+      initAudioEngine();
       if (!audioCtx) return;
       const now = audioCtx.currentTime;
       const closeness = sceneStats.closeness;
@@ -481,7 +483,7 @@
       return screenAspect > videoAspect ? [1.0, videoAspect / screenAspect] : [screenAspect / videoAspect, 1.0];
     }
 
-    let lastW = 0, lastH = 0, lastDepthAt = 0, lastFrameT = 0, autoScanned = false;
+    let lastW = 0, lastH = 0, lastDepthAt = 0, lastFrameT = 0, readyAnnounced = false;
 
     function render(t) {
       const targetW = window.innerWidth;
@@ -499,10 +501,9 @@
         gl.uniform1i(uTexLoc, 0);
       }
 
-      if (!autoScanned && (syntheticMode || (video.readyState >= 2 && video.videoWidth > 0))) {
-        autoScanned = true;
-        statusEl.textContent = syntheticMode ? 'NO CAMERA // SYNTHETIC FIELD' : 'ODRADEK // LOCAL SCAN READY';
-        startScan(false);
+      if (!readyAnnounced && (syntheticMode || (video.readyState >= 2 && video.videoWidth > 0))) {
+        readyAnnounced = true;
+        statusEl.textContent = syntheticMode ? 'NO CAMERA // SYNTHETIC FIELD' : 'ODRADEK // SCAN READY';
       }
 
       if (t - lastDepthAt > 90 && updateDepthField(t)) {

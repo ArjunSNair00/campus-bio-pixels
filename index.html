@@ -72,6 +72,8 @@
     modeSelect.addEventListener('change', () => {
       viewMode = modeSelect.value;
       document.body.classList.toggle('matrix', viewMode === 'matrix');
+      // never carry a finished matrix fade into a fresh switch: idle means fully clean
+      matrixFade = (wasScanning && pulse < 1.75) ? 1 : 0;
     });
 
     const vsSource = [
